@@ -33,7 +33,7 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 data class JournalBackupPayload(
-    val schemaVersion: Int = 3,
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     val exportedAt: Long,
     val moments: List<MomentEntity>,
     val media: List<MediaAttachmentEntity>,
@@ -48,7 +48,11 @@ data class JournalBackupPayload(
     val lifeStages: List<LifeStageEntity>? = null,
     val placeVisits: List<PlaceVisitEntity>? = null,
     val trackSessions: List<TrackSessionEntity>? = null,
-)
+) {
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 3
+    }
+}
 
 data class BackupExportSummary(
     val momentCount: Int,
@@ -106,10 +110,12 @@ class BackupManager(
                 // 1. manifest.json
                 val manifest = mapOf(
                     "app" to "Shike (拾刻)",
-                    "schemaVersion" to 1,
+                    "schemaVersion" to JournalBackupPayload.CURRENT_SCHEMA_VERSION,
                     "exportedAt" to payload.exportedAt,
                     "momentCount" to allMoments.size,
                     "mediaCount" to mediaList.size,
+                    "visitCount" to visits.size,
+                    "trackCount" to tracks.size,
                 )
                 zip.putNextEntry(ZipEntry("manifest.json"))
                 zip.write(gson.toJson(manifest).toByteArray(Charsets.UTF_8))
@@ -130,7 +136,17 @@ class BackupManager(
                     zip.closeEntry()
                 }
 
-                // 4. WebP media files
+                // 4. Open GeoJSON spatial archive (geo-tagged moments, place visits, walk tracks)
+                val geoJson = FootprintGeoJsonBuilder.build(
+                    moments = allMoments,
+                    visits = visits,
+                    tracks = tracks,
+                )
+                zip.putNextEntry(ZipEntry("footprints.geojson"))
+                zip.write(geoJson.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+
+                // 5. WebP media files
                 for (media in mediaList) {
                     val file = File(context.filesDir, media.localWebpPath)
                     if (file.exists()) {

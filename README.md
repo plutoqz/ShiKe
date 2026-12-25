@@ -12,7 +12,7 @@
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.2.10-B88652?style=flat-square)
 ![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-6B8370?style=flat-square)
 ![Local-First](https://img.shields.io/badge/Storage-Room%20%2B%20SQLCipher-6E6578?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.1.0-2C2925?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.2.0-2C2925?style=flat-square)
 
 <br />
 
@@ -87,10 +87,11 @@
 - **独立加密库**：`vault.db` 使用 **SQLCipher 4.6.1** 全库加密，绝不与 `journal.db` 共享检索索引。
 - **密钥派生与生物识别**：主密码通过 `PBKDF2WithHmacSHA256`（`120,000` 次迭代）派生 256-bit 数据密钥；开启生物识别后经 **Android Keystore（AES-256-GCM）** 封装，优先调用 `BIOMETRIC_STRONG` 快速解锁。
 - **防窥与即锁**：进入密匣即启用 `FLAG_SECURE` 禁止截屏与多任务预览；切至后台（`onStop`）或关闭页面立即销毁会话并上锁；敏感字段默认脱敏，复制时在 Android 13+ 标记 `EXTRA_IS_SENSITIVE`。
+- **离线加密备份（`.shikevault`）**：支持在密匣内一键导出/恢复 AES-256-GCM 独立加密的 `.shikevault` 文件，换机或重装时凭口令无损还原。
 
 ### 6. 归档备份与宣纸书签卡
 
-- **可读归档包（`.zip`）**：一键导出包含 `manifest.json`、`data.json`（用于无损恢复）、按月生成的 `markdown/YYYY/YYYY-MM.md`（脱离 App 也能永久阅读）以及全部 WebP 照片；支持选择档案包无损恢复。
+- **可读归档包（`.zip`）**：一键导出包含 `manifest.json`、`data.json`（用于无损恢复）、按月生成的 `markdown/YYYY/YYYY-MM.md`（脱离 App 也能永久阅读）、开放空间格式 `footprints.geojson` 以及全部 WebP 照片；支持选择档案包无损恢复。
 - **宣纸书签卡（PNG）**：将任意一条日记切片或成就印章渲染为 `1080px` 宽的宣纸双框书签卡，直接保存至手机相册 `Pictures/Shike`。
 
 ---
@@ -165,15 +166,18 @@ flowchart LR
 
 ```text
 Shike/
+├── .github/workflows/release.yml               # Tag 触发自动单测、签名打包并发布 GitHub Release
 ├── docs/
 │   └── PRD.md                                  # 产品设计文档与视觉/模型蓝图
 └── app/src/
     ├── main/java/com/shike/app/
-    │   ├── MainActivity.kt                     # 单 Activity 主容器、底部双导航与成就横幅
+    │   ├── MainActivity.kt                     # 轻量单 Activity 壳层、底部双导航与成就横幅
+    │   ├── MainViewModel.kt                    # 应用级主题、后台成就评估流与归档编排
+    │   ├── ShikeViewModelFactory.kt            # 轻量 ViewModel 工厂
     │   ├── ShikeApplication.kt                 # 轻量依赖容器（ShikeContainer）
     │   ├── core/
-    │   │   ├── achievements/                   # 71 枚成就定义、阶梯评估与语境轻感应
-    │   │   ├── backup/                         # .zip 归档导出（JSON + Markdown + WebP）与恢复
+    │   │   ├── achievements/                   # 模型定义、71 枚印章静态目录与评估算法
+    │   │   ├── backup/                         # .zip 归档（JSON + Markdown + GeoJSON + WebP）与恢复
     │   │   ├── calendar/                       # 离线二十四节气与农历计算
     │   │   ├── clip/                           # 链接提取、口令去噪、追踪参数剥离与平台识别
     │   │   ├── database/
@@ -184,16 +188,18 @@ Shike/
     │   │   ├── location/                       # 位置解析与 WalkTrackService 前台轨迹服务
     │   │   ├── media/                          # EXIF 解析与 WebP 轻量化压缩
     │   │   ├── repository/                     # JournalRepository & VaultRepository
-    │   │   └── security/                       # PBKDF2、Keystore 密钥封装与 AES-GCM 离线加解密
+    │   │   └── security/                       # PBKDF2、Keystore 封装与纯 JVM AES-GCM 离线加解密
     │   └── feature/
-    │       ├── today/                          # 「此刻」时间流与轻输入卡片
+    │       ├── today/                          # 「此刻」TodayViewModel 与拆分后的输入/卡片/月历组件
     │       ├── shareclip/                      # 系统分享透明半屏剪藏页
-    │       ├── reflect/                        # 「拾光」（回望、成就、足迹、剪藏与岁月格子）
+    │       ├── reflect/                        # 「拾光」ReflectViewModel 与回望/成就/足迹/剪藏子包
     │       ├── profile/                        # 个人档案与人生阶段管理
-    │       └── vault/                          # 「密匣」锁定门禁与加密条目管理
+    │       └── vault/                          # 「密匣」VaultViewModel、锁屏门禁与 .shikevault 备份界面
     └── test/java/com/shike/app/core/
         ├── achievements/AchievementEngineTest.kt
-        └── clip/ClipParserTest.kt
+        ├── backup/FootprintGeoJsonBuilderTest.kt
+        ├── clip/ClipParserTest.kt
+        └── security/VaultBackupCryptoTest.kt
 ```
 
 ---
@@ -208,11 +214,14 @@ Shike/
 ### 常用命令
 
 ```bash
-# 运行本地单元测试（成就引擎与剪藏解析）
+# 运行本地单元测试（成就引擎、剪藏解析、密匣加密与 GeoJSON）
 ./gradlew testDebugUnitTest
 
 # 构建 Debug APK
 ./gradlew assembleDebug
+
+# 构建 R8 混淆签名 Release APK（需先配置 keystore.properties 或签名环境变量）
+./gradlew assembleRelease
 ```
 
 Windows PowerShell 下请使用 `.\gradlew.bat`。
@@ -245,8 +254,9 @@ adb shell am start -a android.intent.action.SEND -t text/plain \
 
 ```text
 Shike_Journal_YYYY-MM-DD.zip
-├── manifest.json            # 应用标识、版本号、导出时间与条目统计
+├── manifest.json            # 应用标识、schema 版本号、导出时间与条目统计
 ├── data.json                # 完整结构化快照（用于无损恢复）
+├── footprints.geojson       # 开放 GeoJSON 地理归档（带坐标随记、停留足迹与漫步轨迹）
 ├── markdown/
 │   └── YYYY/YYYY-MM.md      # 按月归档的纯文本日记（脱离 App 仍可阅读）
 └── media/
@@ -258,7 +268,7 @@ Shike_Journal_YYYY-MM-DD.zip
 ## 文档与演进
 
 - 完整产品设计理念、交互线框与演进规划见 [docs/PRD.md](docs/PRD.md)。
-- 后续计划持续打磨：密匣 `.shikevault` 离线加密包导出/恢复界面（底层 `VaultSecurityManager` 加解密格式已就绪）、桌面速记与往日回响微件、更细腻的足迹地图可视化与可选 WebDAV 私有归档。
+- 后续计划持续打磨：极速语音输入与静默位置回填、负情绪「折页封存」、桌面速记与往日回响微件、100% 本地离线「跨时间共振」以及更细腻的温润月度切片。
 
 <br />
 

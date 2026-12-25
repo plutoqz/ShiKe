@@ -10,10 +10,7 @@ import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.PBEKeySpec
-import javax.crypto.spec.SecretKeySpec
 
 class VaultSecurityManager(context: Context) {
 
@@ -102,40 +99,14 @@ class VaultSecurityManager(context: Context) {
      * Encrypts arbitrary bytes using a password-derived AES-256-GCM key for offline `.shikevault` export.
      * Format: [4B magic "SHKV"][16B salt][12B iv][ciphertext+tag]
      */
-    fun encryptForOfflineBackup(plainBytes: ByteArray, passphrase: String): ByteArray {
-        val salt = ByteArray(16).also { secureRandom.nextBytes(it) }
-        val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
-        val keyBytes = deriveKey(passphrase, salt)
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
-        val ciphertext = cipher.doFinal(plainBytes)
-        keyBytes.fill(0)
-        return BACKUP_MAGIC + salt + iv + ciphertext
-    }
+    fun encryptForOfflineBackup(plainBytes: ByteArray, passphrase: String): ByteArray =
+        VaultBackupCrypto.encrypt(plainBytes, passphrase)
 
-    fun decryptOfflineBackup(payload: ByteArray, passphrase: String): ByteArray? {
-        if (payload.size <= 32) return null
-        if (!payload.copyOfRange(0, 4).contentEquals(BACKUP_MAGIC)) return null
-        val salt = payload.copyOfRange(4, 20)
-        val iv = payload.copyOfRange(20, 32)
-        val ciphertext = payload.copyOfRange(32, payload.size)
-        val keyBytes = deriveKey(passphrase, salt)
-        return try {
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
-            cipher.doFinal(ciphertext)
-        } catch (_: Exception) {
-            null
-        } finally {
-            keyBytes.fill(0)
-        }
-    }
+    fun decryptOfflineBackup(payload: ByteArray, passphrase: String): ByteArray? =
+        VaultBackupCrypto.decrypt(payload, passphrase)
 
-    private fun deriveKey(passphrase: String, salt: ByteArray): ByteArray {
-        val spec = PBEKeySpec(passphrase.toCharArray(), salt, PBKDF2_ITERATIONS, 256)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        return factory.generateSecret(spec).encoded
-    }
+    private fun deriveKey(passphrase: String, salt: ByteArray): ByteArray =
+        VaultBackupCrypto.deriveKey(passphrase, salt)
 
     private fun sha256(bytes: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -168,7 +139,5 @@ class VaultSecurityManager(context: Context) {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "shike_vault_keystore_wrap_key"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
-        private const val PBKDF2_ITERATIONS = 120_000
-        private val BACKUP_MAGIC = byteArrayOf('S'.code.toByte(), 'H'.code.toByte(), 'K'.code.toByte(), 'V'.code.toByte())
     }
 }
