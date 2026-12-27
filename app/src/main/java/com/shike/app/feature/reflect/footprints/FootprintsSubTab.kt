@@ -5,8 +5,6 @@ import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -39,22 +37,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import com.shike.app.core.database.journal.MomentWithDetails
 import com.shike.app.core.database.journal.PlaceVisitEntity
 import com.shike.app.core.database.journal.TrackSessionEntity
 import com.shike.app.core.designsystem.PaperCard
@@ -64,7 +58,6 @@ import com.shike.app.core.location.ActiveWalkState
 import com.shike.app.core.location.DeviceLocationProvider
 import com.shike.app.core.location.ResolvedLocation
 import com.shike.app.core.location.TrackPoint
-import com.shike.app.feature.reflect.OfflineChinaFootprintMap
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
@@ -78,6 +71,7 @@ private val dateTimeShortFormatter = DateTimeFormatter.ofPattern("MM月dd日 HH:
 internal fun FootprintsSubTab(
     allLitCities: List<String>,
     placeVisits: List<PlaceVisitEntity>,
+    geotaggedMoments: List<MomentWithDetails>,
     trackSessions: List<TrackSessionEntity>,
     activeWalkState: ActiveWalkState,
     onCheckInCurrentLocation: suspend () -> Result<ResolvedLocation>,
@@ -96,6 +90,13 @@ internal fun FootprintsSubTab(
     var pendingAction by remember { mutableStateOf<String?>(null) }
     var selectedTrackId by remember(trackSessions) { mutableStateOf(trackSessions.firstOrNull()?.id) }
     var selectedCity by remember { mutableStateOf<String?>(null) }
+    var mapFocusTarget by remember { mutableStateOf<MapFocusTarget>(MapFocusTarget.FitAll) }
+    var mapFocusNonce by remember { mutableIntStateOf(0) }
+
+    fun focusMap(target: MapFocusTarget) {
+        mapFocusTarget = target
+        mapFocusNonce++
+    }
 
     val filteredVisits = remember(placeVisits, selectedCity) {
         if (selectedCity == null) placeVisits
@@ -122,6 +123,7 @@ internal fun FootprintsSubTab(
                     val res = onCheckInCurrentLocation()
                     res.onSuccess { loc ->
                         Toast.makeText(context, "已记下足迹：${loc.placeName}", Toast.LENGTH_SHORT).show()
+                        focusMap(MapFocusTarget.Point(loc.latitude, loc.longitude, loc.placeName, zoom = 15.8))
                     }.onFailure { err ->
                         Toast.makeText(context, err.message ?: "定位失败", Toast.LENGTH_SHORT).show()
                     }
@@ -148,7 +150,7 @@ internal fun FootprintsSubTab(
     val selectedTrack = remember(trackSessions, selectedTrackId) {
         trackSessions.firstOrNull { it.id == selectedTrackId } ?: trackSessions.firstOrNull()
     }
-    val canvasPoints: List<TrackPoint> = remember(activeWalkState, selectedTrack) {
+    val highlightedTrackPoints: List<TrackPoint> = remember(activeWalkState, selectedTrack) {
         when {
             activeWalkState.isRecording && activeWalkState.points.isNotEmpty() -> activeWalkState.points
             selectedTrack != null -> runCatching {
@@ -156,6 +158,11 @@ internal fun FootprintsSubTab(
             }.getOrDefault(emptyList())
             else -> emptyList()
         }
+    }
+    val highlightedTrackLabel = when {
+        activeWalkState.isRecording -> "实时漫步 ${formatDistance(activeWalkState.distanceMeters)}"
+        selectedTrack != null -> "${selectedTrack.title} · ${formatDistance(selectedTrack.distanceMeters)}"
+        else -> null
     }
 
     LazyColumn(
@@ -233,11 +240,28 @@ internal fun FootprintsSubTab(
             }
         }
 
-        item(key = "china_map") {
-            OfflineChinaFootprintMap(
+        item(key = "real_map") {
+            RealFootprintMapCard(
                 litCities = allLitCities,
+                placeVisits = filteredVisits,
+                geotaggedMoments = geotaggedMoments,
+                highlightedTrackPoints = highlightedTrackPoints,
+                highlightedTrackLabel = highlightedTrackLabel,
                 selectedCity = selectedCity,
-                onSelectCity = { selectedCity = it },
+                focusTarget = mapFocusTarget,
+                focusNonce = mapFocusNonce,
+                onSelectCity = { city ->
+                    selectedCity = city
+                    if (city != null) {
+                        focusMap(MapFocusTarget.City(city))
+                    } else {
+                        focusMap(MapFocusTarget.FitAll)
+                    }
+                },
+                onResetToAll = {
+                    selectedCity = null
+                    focusMap(MapFocusTarget.FitAll)
+                },
             )
         }
 
@@ -272,7 +296,11 @@ internal fun FootprintsSubTab(
                                 selected = selectedCity == city,
                                 accentColor = Shike.colors.accentAmber,
                                 softColor = Shike.colors.accentAmberSoft,
-                                onClick = { selectedCity = if (selectedCity == city) null else city },
+                                onClick = {
+                                    val next = if (selectedCity == city) null else city
+                                    selectedCity = next
+                                    focusMap(if (next != null) MapFocusTarget.City(next) else MapFocusTarget.FitAll)
+                                },
                             )
                         }
                     }
@@ -280,23 +308,9 @@ internal fun FootprintsSubTab(
             }
         }
 
-        if (canvasPoints.isNotEmpty() || filteredVisits.isNotEmpty()) {
-            item(key = "paper_map") {
-                PaperTrajectoryCanvas(
-                    trackPoints = canvasPoints,
-                    visits = filteredVisits,
-                    caption = when {
-                        activeWalkState.isRecording -> "实时漫步路线预览"
-                        selectedTrack != null -> "${selectedTrack.title} · ${formatDistance(selectedTrack.distanceMeters)}"
-                        else -> "已记录 ${filteredVisits.size} 处停留足迹"
-                    },
-                )
-            }
-        }
-
         if (trackSessions.isNotEmpty()) {
             item(key = "tracks_hdr") {
-                Text("漫步轨迹（${trackSessions.size}）", style = MaterialTheme.typography.labelMedium, color = Shike.colors.textSecondary)
+                Text("漫步轨迹（${trackSessions.size} · 点按在地图中聚焦）", style = MaterialTheme.typography.labelMedium, color = Shike.colors.textSecondary)
             }
             items(trackSessions, key = { "trk_${it.id}" }) { track ->
                 val timeStr = remember(track.startedAt) {
@@ -306,7 +320,10 @@ internal fun FootprintsSubTab(
                 PaperCard(
                     modifier = Modifier.fillMaxWidth(),
                     borderColor = if (isSelected) Shike.colors.accentSage.copy(alpha = 0.6f) else Shike.colors.hairline,
-                    onClick = { selectedTrackId = track.id },
+                    onClick = {
+                        selectedTrackId = track.id
+                        focusMap(MapFocusTarget.Track(track.id))
+                    },
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -329,16 +346,29 @@ internal fun FootprintsSubTab(
         if (filteredVisits.isNotEmpty()) {
             item(key = "visits_hdr") {
                 Text(
-                    text = if (selectedCity != null) "$selectedCity · 停留足迹（${filteredVisits.size}）" else "停留足迹（${filteredVisits.size}）",
+                    text = if (selectedCity != null) "$selectedCity · 停留足迹（${filteredVisits.size}）" else "停留足迹（${filteredVisits.size} · 点按定位）",
                     style = MaterialTheme.typography.labelMedium,
                     color = Shike.colors.textSecondary,
                 )
             }
-            items(filteredVisits.take(20), key = { "visit_${it.id}" }) { visit ->
+            items(filteredVisits.take(30), key = { "visit_${it.id}" }) { visit ->
                 val timeStr = remember(visit.visitedAt) {
                     Instant.ofEpochMilli(visit.visitedAt).atZone(ZoneId.systemDefault()).format(dateTimeShortFormatter)
                 }
-                PaperCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
+                PaperCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    onClick = {
+                        focusMap(
+                            MapFocusTarget.Point(
+                                lat = visit.latitude,
+                                lng = visit.longitude,
+                                label = visit.placeName,
+                                zoom = 16.0,
+                            ),
+                        )
+                    },
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Outlined.Place, null, tint = Shike.colors.accentSage, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
@@ -355,92 +385,6 @@ internal fun FootprintsSubTab(
         }
 
         item { Spacer(Modifier.height(24.dp)) }
-    }
-}
-
-@Composable
-private fun PaperTrajectoryCanvas(
-    trackPoints: List<TrackPoint>,
-    visits: List<PlaceVisitEntity>,
-    caption: String,
-) {
-    val gridColor = Shike.colors.hairline
-    val routeColor = Shike.colors.accentSage
-    val pinColor = Shike.colors.accentAmber
-
-    PaperCard(
-        modifier = Modifier.fillMaxWidth(),
-        containerColor = Shike.colors.surfaceElevated,
-        contentPadding = PaddingValues(14.dp),
-    ) {
-        Text(caption, style = MaterialTheme.typography.labelMedium, color = Shike.colors.textSecondary)
-        Spacer(Modifier.height(10.dp))
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(150.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Shike.colors.surface),
-        ) {
-            val cols = 6
-            val rows = 4
-            for (i in 1 until cols) {
-                val x = size.width * i / cols
-                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
-            }
-            for (j in 1 until rows) {
-                val y = size.height * j / rows
-                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-            }
-
-            val allCoords = if (trackPoints.isNotEmpty()) {
-                trackPoints.map { it.lat to it.lng }
-            } else {
-                visits.map { it.latitude to it.longitude }
-            }
-            if (allCoords.isEmpty()) return@Canvas
-
-            val minLat = allCoords.minOf { it.first }
-            val maxLat = allCoords.maxOf { it.first }
-            val minLng = allCoords.minOf { it.second }
-            val maxLng = allCoords.maxOf { it.second }
-            val latSpan = (maxLat - minLat).coerceAtLeast(0.0005)
-            val lngSpan = (maxLng - minLng).coerceAtLeast(0.0005)
-            val pad = 24.dp.toPx()
-            val drawW = (size.width - pad * 2).coerceAtLeast(1f)
-            val drawH = (size.height - pad * 2).coerceAtLeast(1f)
-
-            fun toOffset(lat: Double, lng: Double): Offset {
-                val nx = ((lng - minLng) / lngSpan).toFloat().coerceIn(0f, 1f)
-                val ny = (1.0 - (lat - minLat) / latSpan).toFloat().coerceIn(0f, 1f)
-                return Offset(pad + nx * drawW, pad + ny * drawH)
-            }
-
-            if (trackPoints.size >= 2) {
-                val path = Path()
-                trackPoints.forEachIndexed { idx, pt ->
-                    val o = toOffset(pt.lat, pt.lng)
-                    if (idx == 0) path.moveTo(o.x, o.y) else path.lineTo(o.x, o.y)
-                }
-                drawPath(
-                    path = path,
-                    color = routeColor,
-                    style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-                )
-                val startO = toOffset(trackPoints.first().lat, trackPoints.first().lng)
-                val endO = toOffset(trackPoints.last().lat, trackPoints.last().lng)
-                drawCircle(color = routeColor.copy(alpha = 0.25f), radius = 10.dp.toPx(), center = startO)
-                drawCircle(color = routeColor, radius = 4.5.dp.toPx(), center = startO)
-                drawCircle(color = pinColor.copy(alpha = 0.25f), radius = 11.dp.toPx(), center = endO)
-                drawCircle(color = pinColor, radius = 5.dp.toPx(), center = endO)
-            } else {
-                allCoords.forEach { (lat, lng) ->
-                    val o = toOffset(lat, lng)
-                    drawCircle(color = pinColor.copy(alpha = 0.22f), radius = 10.dp.toPx(), center = o)
-                    drawCircle(color = pinColor, radius = 4.5.dp.toPx(), center = o)
-                }
-            }
-        }
     }
 }
 

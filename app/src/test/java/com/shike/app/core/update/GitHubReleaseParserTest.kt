@@ -136,4 +136,72 @@ class GitHubReleaseParserTest {
         assertEquals("512 KB", GitHubReleaseParser.formatFileSize(512L * 1024L))
         assertEquals("", GitHubReleaseParser.formatFileSize(0L))
     }
+
+    @Test
+    fun parsesUpdateManifestJsonWithEmbeddedSha256AndMirror() {
+        val manifestJson = """
+            {
+              "tagName": "v0.2.2",
+              "versionName": "0.2.2",
+              "releaseTitle": "拾刻 Shike v0.2.2",
+              "releaseNotes": "- 升级高精度足迹地图\n- 修复 GitHub 检查更新受阻问题",
+              "publishedAt": "2026-12-27T13:00:00Z",
+              "releasePageUrl": "https://github.com/plutoqz/ShiKe/releases/tag/v0.2.2",
+              "apkAssetName": "Shike-v0.2.2-release.apk",
+              "apkDownloadUrl": "https://github.com/plutoqz/ShiKe/releases/download/v0.2.2/Shike-v0.2.2-release.apk",
+              "apkSizeBytes": 24800000,
+              "apkSha256": "EADB8EAEF94F770785C069067849342E9DA71A261DB9275EE348EAD56252A18F"
+            }
+        """.trimIndent()
+
+        val info = GitHubReleaseParser.parseUpdateManifest(
+            json = manifestJson,
+            sourceLabel = "镜像加速 (gh-proxy.com)",
+            preferredMirrorPrefix = "https://gh-proxy.com/",
+        )
+        assertNotNull(info)
+        requireNotNull(info)
+        assertEquals("v0.2.2", info.tagName)
+        assertEquals("0.2.2", info.versionName)
+        assertEquals("2026-12-27", info.publishedAt)
+        assertEquals("eadb8eaef94f770785c069067849342e9da71a261db9275ee348ead56252a18f", info.expectedSha256)
+        assertEquals("镜像加速 (gh-proxy.com)", info.sourceLabel)
+        assertEquals("https://gh-proxy.com/", info.preferredMirrorPrefix)
+        assertEquals(24800000L, info.apkSizeBytes)
+    }
+
+    @Test
+    fun parsesGitHubReleasesAtomFeedWithoutRateLimit() {
+        val atomXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Release notes from ShiKe</title>
+              <entry>
+                <id>tag:github.com,2008:Repository/1511043799/v0.2.2</id>
+                <updated>2026-12-27T12:29:52Z</updated>
+                <link rel="alternate" type="text/html" href="https://github.com/plutoqz/ShiKe/releases/tag/v0.2.2"/>
+                <title>拾刻 Shike v0.2.2</title>
+                <content type="html">&lt;ul&gt;&lt;li&gt;真实高精度地图&lt;/li&gt;&lt;li&gt;多通道检查更新&lt;/li&gt;&lt;/ul&gt;</content>
+              </entry>
+            </feed>
+        """.trimIndent()
+
+        val info = GitHubReleaseParser.parseReleasesAtomFeed(
+            xml = atomXml,
+            sourceLabel = "镜像加速 (gh-proxy.org)",
+            preferredMirrorPrefix = "https://gh-proxy.org/",
+        )
+        assertNotNull(info)
+        requireNotNull(info)
+        assertEquals("v0.2.2", info.tagName)
+        assertEquals("0.2.2", info.versionName)
+        assertEquals("拾刻 Shike v0.2.2", info.releaseTitle)
+        assertEquals("2026-12-27", info.publishedAt)
+        assertEquals("Shike-v0.2.2-release.apk", info.apkAssetName)
+        assertEquals(
+            "https://github.com/plutoqz/ShiKe/releases/download/v0.2.2/Shike-v0.2.2-release.apk",
+            info.apkDownloadUrl,
+        )
+        assertTrue(info.releaseNotes.contains("真实高精度地图"))
+    }
 }

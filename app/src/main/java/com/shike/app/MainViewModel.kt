@@ -258,6 +258,7 @@ class MainViewModel(
                             currentVersion = result.currentVersion,
                             latestVersion = result.latestVersion,
                             releasePageUrl = result.releasePageUrl,
+                            sourceLabel = result.sourceLabel,
                             checkedAtMillis = System.currentTimeMillis(),
                         )
 
@@ -300,11 +301,12 @@ class MainViewModel(
             try {
                 val result = updateManager.downloadAndVerifyApk(
                     release = release,
-                    onProgress = { downloaded, total ->
+                    onProgress = { downloaded, total, channelLabel ->
                         _appUpdateState.value = AppUpdateState.Downloading(
                             release = release,
                             downloadedBytes = downloaded,
                             totalBytes = total,
+                            activeChannelLabel = channelLabel,
                         )
                     },
                     onVerifying = {

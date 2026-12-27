@@ -11,3 +11,7 @@
 -keep class com.shike.app.core.repository.VaultBackupPayload { *; }
 -keep class com.shike.app.core.location.TrackPoint { *; }
 -keep class com.shike.app.core.update.** { *; }
+
+# Keep osmdroid tile providers & reflection internals intact under R8
+-keep class org.osmdroid.** { *; }
+-dontwarn org.osmdroid.**

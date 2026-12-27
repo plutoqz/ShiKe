@@ -97,7 +97,7 @@ fun AppUpdateDialog(
                         )
                         Spacer(Modifier.width(12.dp))
                         Text(
-                            text = "正在连接 GitHub Releases 获取最新版本…",
+                            text = "正在连接更新通道（含国内加速镜像）获取最新版本…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Shike.colors.textSecondary,
                         )
@@ -131,7 +131,7 @@ fun AppUpdateDialog(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "当前运行拾刻 v${state.currentVersion}，GitHub 最新正式版为 v${state.latestVersion}。",
+                            text = "当前运行拾刻 v${state.currentVersion}，最新正式版为 v${state.latestVersion}（通道：${state.sourceLabel}）。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = Shike.colors.textSecondary,
                         )
@@ -201,7 +201,7 @@ fun AppUpdateDialog(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (release.publishedAt.isNotBlank()) {
                             Text(
-                                text = "${release.releaseTitle} · 发布于 ${release.publishedAt}",
+                                text = "${release.releaseTitle} · ${release.publishedAt} · ${release.sourceLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Shike.colors.textSecondary,
                             )
@@ -316,7 +316,7 @@ fun AppUpdateDialog(
                             }
                         }
                         Text(
-                            text = "下载完成后将自动校验安装包完整性，并直接进入系统安装界面。",
+                            text = "下载通道：${state.activeChannelLabel} · 完成后将自动做 SHA-256 校验并进入系统安装。",
                             style = MaterialTheme.typography.labelSmall,
                             color = Shike.colors.textTertiary,
                         )

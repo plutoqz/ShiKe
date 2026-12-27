@@ -180,9 +180,13 @@ fun ReflectScreen(
 
             ReflectSubTab.FOOTPRINTS -> {
                 val activeWalkState by viewModel.activeWalkState.collectAsState()
+                val geotaggedMoments = remember(data.allMoments) {
+                    data.allMoments.filter { it.moment.latitude != null && it.moment.longitude != null }
+                }
                 FootprintsSubTab(
                     allLitCities = data.allLitCities,
                     placeVisits = data.placeVisits,
+                    geotaggedMoments = geotaggedMoments,
                     trackSessions = data.trackSessions,
                     activeWalkState = activeWalkState,
                     onCheckInCurrentLocation = viewModel::checkInCurrentLocation,

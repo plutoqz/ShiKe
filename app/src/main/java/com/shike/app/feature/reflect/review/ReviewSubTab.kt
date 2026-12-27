@@ -347,9 +347,9 @@ private fun AppUpdateCard(
     onOpenReleasePage: (String) -> Unit,
 ) {
     val statusText = when (state) {
-        AppUpdateState.Idle -> "支持在应用内检查 GitHub Releases 新版本、下载校验并直接安装"
-        AppUpdateState.Checking -> "正在连接 GitHub 检查最新版本…"
-        is AppUpdateState.UpToDate -> "当前已是最新版本（最新正式版 v${state.latestVersion}）"
+        AppUpdateState.Idle -> "支持应用内检查更新、镜像加速下载、SHA-256 校验与直接安装"
+        AppUpdateState.Checking -> "正在多通道检查最新版本…"
+        is AppUpdateState.UpToDate -> "当前已是最新版本（v${state.latestVersion} · ${state.sourceLabel}）"
         is AppUpdateState.Available -> "发现新版本 ${state.release.tagName}，点击查看更新日志并下载安装"
         is AppUpdateState.Downloading -> {
             val pct = state.progress?.let { "${(it * 100f).roundToInt()}%" } ?: "下载中"

@@ -11,9 +11,14 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.shike.app.BuildConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -23,12 +28,14 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface UpdateCheckResult {
     data class UpToDate(
         val currentVersion: String,
         val latestVersion: String,
         val releasePageUrl: String,
+        val sourceLabel: String,
     ) : UpdateCheckResult
 
     data class UpdateAvailable(
@@ -59,61 +66,90 @@ class AppUpdateManager(
     val isDebugBuild: Boolean
         get() = BuildConfig.DEBUG
 
+    /**
+     * Multi-channel release check that avoids GitHub REST API rate limits (60 req/hr)
+     * and automatically accelerates via verified China-accessible mirrors when direct
+     * GitHub access is blocked or slow.
+     */
     suspend fun checkLatestRelease(): Result<UpdateCheckResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val connection = openConnectionFollowingRedirects(
-                url = LATEST_RELEASE_API_URL,
-                headers = mapOf(
-                    "Accept" to "application/vnd.github+json",
-                    "X-GitHub-Api-Version" to "2022-11-28",
-                    "User-Agent" to userAgent(),
-                ),
-                connectTimeoutMs = 12_000,
-                readTimeoutMs = 15_000,
+        try {
+            // Wave 1: race zero-rate-limit manifest (direct + top mirrors) and official API
+            val wave1Candidates = listOf(
+                CheckCandidate("镜像加速 (gh-proxy.com)", MIRROR_PREFIXES[0]) {
+                    fetchManifest(MIRROR_PREFIXES[0] + LATEST_MANIFEST_URL, "镜像加速 (gh-proxy.com)", MIRROR_PREFIXES[0])
+                },
+                CheckCandidate("镜像加速 (gh-proxy.org)", MIRROR_PREFIXES[1]) {
+                    fetchManifest(MIRROR_PREFIXES[1] + LATEST_MANIFEST_URL, "镜像加速 (gh-proxy.org)", MIRROR_PREFIXES[1])
+                },
+                CheckCandidate("GitHub 直连", null) {
+                    fetchManifest(LATEST_MANIFEST_URL, "GitHub 直连", null)
+                },
+                CheckCandidate("GitHub API", null) {
+                    fetchGitHubApiLatest()
+                },
             )
-            try {
-                when (val code = connection.responseCode) {
-                    in 200..299 -> {
-                        val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                        val release = GitHubReleaseParser.parseLatestRelease(body)
-                            ?: throw UserFacingUpdateException("未在最新 GitHub Release 中找到可用的 Android 安装包")
 
-                        if (!GitHubReleaseParser.isNewerVersion(currentVersionName, release.versionName)) {
-                            cleanupUpdatesDir(keepFileName = null)
-                            UpdateCheckResult.UpToDate(
-                                currentVersion = currentVersionName,
-                                latestVersion = release.versionName,
-                                releasePageUrl = release.releasePageUrl,
-                            )
-                        } else {
-                            val cachedFile = File(updatesDir, release.apkAssetName)
-                            val hasCached = cachedFile.isFile &&
-                                cachedFile.length() > 0L &&
-                                (release.apkSizeBytes <= 0L || cachedFile.length() == release.apkSizeBytes)
-                            UpdateCheckResult.UpdateAvailable(
-                                release = release,
-                                cachedApkReady = hasCached,
-                            )
-                        }
-                    }
+            val wave1Release = raceForFirstRelease(wave1Candidates)
 
-                    404 -> throw UserFacingUpdateException("仓库暂未发布正式版本")
-                    403, 429 -> throw UserFacingUpdateException("GitHub 接口访问次数受限，请稍后再试或前往发布页手动下载")
-                    else -> throw UserFacingUpdateException("检查更新失败（HTTP $code），请稍后重试")
-                }
-            } finally {
-                connection.disconnect()
+            // Wave 2: fallback to backup mirrors + zero-rate-limit Releases Atom feed
+            val release = wave1Release ?: raceForFirstRelease(
+                listOf(
+                    CheckCandidate("镜像加速 (gh-proxy.com Atom)", MIRROR_PREFIXES[0]) {
+                        fetchAtomFeed(MIRROR_PREFIXES[0] + RELEASES_ATOM_URL, "镜像加速 (gh-proxy.com)", MIRROR_PREFIXES[0])
+                    },
+                    CheckCandidate("镜像加速 (gh-proxy.org Atom)", MIRROR_PREFIXES[1]) {
+                        fetchAtomFeed(MIRROR_PREFIXES[1] + RELEASES_ATOM_URL, "镜像加速 (gh-proxy.org)", MIRROR_PREFIXES[1])
+                    },
+                    CheckCandidate("镜像加速 (hk.gh-proxy.com)", MIRROR_PREFIXES[2]) {
+                        fetchManifest(MIRROR_PREFIXES[2] + LATEST_MANIFEST_URL, "镜像加速 (hk.gh-proxy.com)", MIRROR_PREFIXES[2])
+                            ?: fetchAtomFeed(MIRROR_PREFIXES[2] + RELEASES_ATOM_URL, "镜像加速 (hk.gh-proxy.com)", MIRROR_PREFIXES[2])
+                    },
+                    CheckCandidate("镜像加速 (gh.llkk.cc)", MIRROR_PREFIXES[3]) {
+                        fetchManifest(MIRROR_PREFIXES[3] + LATEST_MANIFEST_URL, "镜像加速 (gh.llkk.cc)", MIRROR_PREFIXES[3])
+                            ?: fetchAtomFeed(MIRROR_PREFIXES[3] + RELEASES_ATOM_URL, "镜像加速 (gh.llkk.cc)", MIRROR_PREFIXES[3])
+                    },
+                    CheckCandidate("GitHub Atom", null) {
+                        fetchAtomFeed(RELEASES_ATOM_URL, "GitHub 直连", null)
+                    },
+                ),
+            ) ?: return@withContext Result.failure(
+                UserFacingUpdateException("已尝试 GitHub 直连与多条国内镜像加速通道，均暂不可达。请检查手机网络连接后重试，或点击下方打开发布页。"),
+            )
+
+            val checkResult = if (!GitHubReleaseParser.isNewerVersion(currentVersionName, release.versionName)) {
+                cleanupUpdatesDir(keepFileName = null)
+                UpdateCheckResult.UpToDate(
+                    currentVersion = currentVersionName,
+                    latestVersion = release.versionName,
+                    releasePageUrl = release.releasePageUrl,
+                    sourceLabel = release.sourceLabel,
+                )
+            } else {
+                val cachedFile = File(updatesDir, release.apkAssetName)
+                val hasCached = cachedFile.isFile &&
+                    cachedFile.length() > 0L &&
+                    (release.apkSizeBytes <= 0L || cachedFile.length() == release.apkSizeBytes)
+                UpdateCheckResult.UpdateAvailable(
+                    release = release,
+                    cachedApkReady = hasCached,
+                )
             }
-        }.recoverCatching { err ->
-            if (err is CancellationException) throw err
-            if (err is UserFacingUpdateException) throw err
-            throw UserFacingUpdateException("网络连接失败，请检查网络或代理后重试", err)
+            Result.success(checkResult)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            val msg = if (err is UserFacingUpdateException && !err.message.isNullOrBlank()) {
+                err.message!!
+            } else {
+                "检查更新失败，请检查网络连接后重试"
+            }
+            Result.failure(UserFacingUpdateException(msg, err))
         }
     }
 
     suspend fun downloadAndVerifyApk(
         release: ReleaseUpdateInfo,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, channelLabel: String) -> Unit,
         onVerifying: () -> Unit,
     ): Result<VerifiedApk> = withContext(Dispatchers.IO) {
         val dir = updatesDir
@@ -127,9 +163,10 @@ class AppUpdateManager(
         try {
             cleanupUpdatesDir(keepFileName = release.apkAssetName)
 
-            val expectedSha256 = fetchExpectedSha256BestEffort(release.sha256DownloadUrl)
+            val expectedSha256 = release.expectedSha256
+                ?: fetchExpectedSha256BestEffort(release.sha256DownloadUrl, release.preferredMirrorPrefix)
 
-            // Reuse an already-downloaded APK if it passes verification
+            // Reuse an already-downloaded APK if it passes integrity verification
             if (targetFile.isFile && targetFile.length() > 0L) {
                 onVerifying()
                 val cachedShaMatch = if (expectedSha256 != null) {
@@ -152,62 +189,46 @@ class AppUpdateManager(
                 targetFile.delete()
             }
 
-            if (partFile.exists()) {
-                partFile.delete()
-            }
-
-            val connection = openConnectionFollowingRedirects(
-                url = release.apkDownloadUrl,
-                headers = mapOf("User-Agent" to userAgent()),
-                connectTimeoutMs = 15_000,
-                readTimeoutMs = 30_000,
+            val downloadCandidates = buildOrderedDownloadCandidates(
+                directUrl = release.apkDownloadUrl,
+                preferredMirrorPrefix = release.preferredMirrorPrefix,
             )
 
-            val computedSha256 = try {
-                val code = connection.responseCode
-                if (code !in 200..299) {
-                    throw UserFacingUpdateException("安装包下载失败（HTTP $code），请重试或前往发布页下载")
+            var computedSha256: String? = null
+            var lastError: Throwable? = null
+
+            for ((channelLabel, candidateUrl) in downloadCandidates) {
+                currentCoroutineContext().ensureActive()
+                if (partFile.exists()) partFile.delete()
+
+                try {
+                    computedSha256 = streamDownloadToPartFile(
+                        url = candidateUrl,
+                        partFile = partFile,
+                        fallbackTotalBytes = release.apkSizeBytes,
+                        channelLabel = channelLabel,
+                        onProgress = onProgress,
+                    )
+                    break
+                } catch (ce: CancellationException) {
+                    partFile.delete()
+                    throw ce
+                } catch (err: Throwable) {
+                    partFile.delete()
+                    lastError = err
                 }
-
-                val contentLength = connection.contentLengthLong
-                    .takeIf { it > 0L }
-                    ?: release.apkSizeBytes
-                var downloaded = 0L
-                var lastEmitTime = 0L
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buffer = ByteArray(16 * 1024)
-
-                onProgress(0L, contentLength)
-                connection.inputStream.use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            downloaded += read
-
-                            val now = SystemClock.elapsedRealtime()
-                            if (now - lastEmitTime >= 80L || (contentLength > 0L && downloaded >= contentLength)) {
-                                lastEmitTime = now
-                                onProgress(downloaded, contentLength)
-                            }
-                        }
-                        output.flush()
-                    }
-                }
-                onProgress(downloaded, contentLength)
-                digest.digest().toHexLower()
-            } finally {
-                connection.disconnect()
             }
+
+            val finalSha = computedSha256
+                ?: throw UserFacingUpdateException(
+                    "所有下载线路均失败，请检查网络后重试或前往发布页手动下载",
+                    lastError,
+                )
 
             currentCoroutineContext().ensureActive()
             onVerifying()
 
-            if (expectedSha256 != null && !computedSha256.equals(expectedSha256, ignoreCase = true)) {
+            if (expectedSha256 != null && !finalSha.equals(expectedSha256, ignoreCase = true)) {
                 partFile.delete()
                 throw UserFacingUpdateException("安装包 SHA-256 校验未通过，文件可能损坏，请重新下载")
             }
@@ -270,15 +291,212 @@ class AppUpdateManager(
         }
     }
 
-    private fun fetchExpectedSha256BestEffort(sha256Url: String?): String? {
+    private suspend fun raceForFirstRelease(candidates: List<CheckCandidate>): ReleaseUpdateInfo? {
+        if (candidates.isEmpty()) return null
+        val winner = CompletableDeferred<ReleaseUpdateInfo?>()
+        val remaining = AtomicInteger(candidates.size)
+        val raceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        candidates.forEach { candidate ->
+            raceScope.launch {
+                val result = runCatching { candidate.fetch() }.getOrNull()
+                if (result != null) {
+                    winner.complete(result)
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(null)
+                }
+            }
+        }
+
+        return try {
+            winner.await()
+        } finally {
+            raceScope.cancel()
+        }
+    }
+
+    private fun fetchManifest(
+        url: String,
+        sourceLabel: String,
+        mirrorPrefix: String?,
+    ): ReleaseUpdateInfo? {
+        val conn = openConnectionFollowingRedirects(
+            url = url,
+            headers = mapOf(
+                "Accept" to "application/json",
+                "User-Agent" to userAgent(),
+            ),
+            connectTimeoutMs = 6_000,
+            readTimeoutMs = 8_000,
+        )
+        return try {
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            GitHubReleaseParser.parseUpdateManifest(
+                json = body,
+                sourceLabel = sourceLabel,
+                preferredMirrorPrefix = mirrorPrefix,
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchGitHubApiLatest(): ReleaseUpdateInfo? {
+        val conn = openConnectionFollowingRedirects(
+            url = LATEST_RELEASE_API_URL,
+            headers = mapOf(
+                "Accept" to "application/vnd.github+json",
+                "X-GitHub-Api-Version" to "2022-11-28",
+                "User-Agent" to userAgent(),
+            ),
+            connectTimeoutMs = 6_000,
+            readTimeoutMs = 8_000,
+        )
+        return try {
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            GitHubReleaseParser.parseLatestRelease(
+                json = body,
+                sourceLabel = "GitHub 直连",
+                preferredMirrorPrefix = null,
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchAtomFeed(
+        url: String,
+        sourceLabel: String,
+        mirrorPrefix: String?,
+    ): ReleaseUpdateInfo? {
+        val conn = openConnectionFollowingRedirects(
+            url = url,
+            headers = mapOf(
+                "Accept" to "application/atom+xml, application/xml, text/xml",
+                "User-Agent" to userAgent(),
+            ),
+            connectTimeoutMs = 6_000,
+            readTimeoutMs = 8_000,
+        )
+        return try {
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            GitHubReleaseParser.parseReleasesAtomFeed(
+                xml = body,
+                sourceLabel = sourceLabel,
+                preferredMirrorPrefix = mirrorPrefix,
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun streamDownloadToPartFile(
+        url: String,
+        partFile: File,
+        fallbackTotalBytes: Long,
+        channelLabel: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, channelLabel: String) -> Unit,
+    ): String {
+        val connection = openConnectionFollowingRedirects(
+            url = url,
+            headers = mapOf("User-Agent" to userAgent()),
+            connectTimeoutMs = 10_000,
+            readTimeoutMs = 25_000,
+        )
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                throw IOException("HTTP $code")
+            }
+
+            val contentLength = connection.contentLengthLong
+                .takeIf { it > 0L }
+                ?: fallbackTotalBytes
+            var downloaded = 0L
+            var lastEmitTime = 0L
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(16 * 1024)
+
+            onProgress(0L, contentLength, channelLabel)
+            connection.inputStream.use { input ->
+                FileOutputStream(partFile).use { output ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        output.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        downloaded += read
+
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastEmitTime >= 80L || (contentLength > 0L && downloaded >= contentLength)) {
+                            lastEmitTime = now
+                            onProgress(downloaded, contentLength, channelLabel)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+            if (downloaded <= 0L) {
+                throw IOException("下载内容为空")
+            }
+            onProgress(downloaded, contentLength, channelLabel)
+            return digest.digest().toHexLower()
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun buildOrderedDownloadCandidates(
+        directUrl: String,
+        preferredMirrorPrefix: String?,
+    ): List<Pair<String, String>> {
+        val list = mutableListOf<Pair<String, String>>()
+        val seen = HashSet<String>()
+
+        fun addCandidate(label: String, url: String) {
+            if (seen.add(url)) {
+                list.add(label to url)
+            }
+        }
+
+        if (preferredMirrorPrefix != null) {
+            addCandidate(mirrorLabel(preferredMirrorPrefix), preferredMirrorPrefix + directUrl)
+            MIRROR_PREFIXES.forEach { prefix ->
+                addCandidate(mirrorLabel(prefix), prefix + directUrl)
+            }
+            addCandidate("GitHub 直连", directUrl)
+        } else {
+            addCandidate("GitHub 直连", directUrl)
+            MIRROR_PREFIXES.forEach { prefix ->
+                addCandidate(mirrorLabel(prefix), prefix + directUrl)
+            }
+        }
+        return list
+    }
+
+    private fun mirrorLabel(prefix: String): String {
+        val host = runCatching { URL(prefix).host }.getOrNull().orEmpty()
+        return if (host.isNotBlank()) "镜像加速 ($host)" else "镜像加速"
+    }
+
+    private fun fetchExpectedSha256BestEffort(
+        sha256Url: String?,
+        preferredMirrorPrefix: String?,
+    ): String? {
         if (sha256Url.isNullOrBlank()) return null
-        repeat(2) {
+        val candidates = buildOrderedDownloadCandidates(sha256Url, preferredMirrorPrefix)
+        for ((_, candidateUrl) in candidates.take(3)) {
             val result = runCatching {
                 val conn = openConnectionFollowingRedirects(
-                    url = sha256Url,
+                    url = candidateUrl,
                     headers = mapOf("User-Agent" to userAgent()),
-                    connectTimeoutMs = 8_000,
-                    readTimeoutMs = 8_000,
+                    connectTimeoutMs = 6_000,
+                    readTimeoutMs = 6_000,
                 )
                 try {
                     if (conn.responseCode !in 200..299) return@runCatching null
@@ -444,6 +662,12 @@ class AppUpdateManager(
     private fun ByteArray.toHexLower(): String =
         joinToString("") { b -> String.format(Locale.US, "%02x", b) }
 
+    private data class CheckCandidate(
+        val label: String,
+        val mirrorPrefix: String?,
+        val fetch: () -> ReleaseUpdateInfo?,
+    )
+
     private data class ApkInspectionResult(
         val signatureConflictWarning: String?,
     )
@@ -458,8 +682,18 @@ class AppUpdateManager(
         const val REPO_NAME = "ShiKe"
         const val LATEST_RELEASE_API_URL =
             "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
+        const val LATEST_MANIFEST_URL =
+            "https://github.com/$REPO_OWNER/$REPO_NAME/releases/latest/download/update-manifest.json"
+        const val RELEASES_ATOM_URL =
+            "https://github.com/$REPO_OWNER/$REPO_NAME/releases.atom"
         const val RELEASES_PAGE_URL =
             "https://github.com/$REPO_OWNER/$REPO_NAME/releases"
+        val MIRROR_PREFIXES: List<String> = listOf(
+            "https://gh-proxy.com/",
+            "https://gh-proxy.org/",
+            "https://hk.gh-proxy.com/",
+            "https://gh.llkk.cc/",
+        )
         private const val UPDATES_DIR_NAME = "updates"
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
     }

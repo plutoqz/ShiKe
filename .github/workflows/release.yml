@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.2.1)"
+        description: "Release tag name (e.g. v0.2.2)"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -60,6 +60,7 @@ jobs:
         id: assets
         run: |
           TAG_NAME="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION_NAME="${TAG_NAME#v}"
           APK_SRC="app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$APK_SRC" ]; then
             echo "::error::Expected signed APK at $APK_SRC was not generated."
@@ -69,6 +70,34 @@ jobs:
           APK_NAME="Shike-${TAG_NAME}-release.apk"
           cp "$APK_SRC" "dist/${APK_NAME}"
           (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          APK_SHA256="$(awk '{print $1}' "dist/${APK_NAME}.sha256")"
+          APK_SIZE="$(stat -c%s "dist/${APK_NAME}")"
+          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          PREV_TAG="$(git tag --sort=-v:refname | grep -v "^${TAG_NAME}$" | head -n 1 || true)"
+          if [ -n "$PREV_TAG" ]; then
+            NOTES="$(git log "${PREV_TAG}..HEAD" --pretty=format:'- %s' | head -n 20)"
+          else
+            NOTES="$(git log -n 10 --pretty=format:'- %s')"
+          fi
+          python3 - "$TAG_NAME" "$VERSION_NAME" "$APK_NAME" "$APK_SIZE" "$APK_SHA256" "$PUBLISHED_AT" "$NOTES" <<'PY'
+          import json, sys
+          tag, ver, apk_name, size, sha, published, notes = sys.argv[1:8]
+          repo = "plutoqz/ShiKe"
+          manifest = {
+              "tagName": tag,
+              "versionName": ver,
+              "releaseTitle": f"拾刻 Shike {tag}",
+              "releaseNotes": notes.strip() or "包含功能增强与体验优化。",
+              "publishedAt": published,
+              "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "apkAssetName": apk_name,
+              "apkDownloadUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "apkSizeBytes": int(size),
+              "apkSha256": sha.lower(),
+          }
+          with open("dist/update-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          PY
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
 
@@ -81,3 +110,4 @@ jobs:
           files: |
             dist/${{ steps.assets.outputs.apk_name }}
             dist/${{ steps.assets.outputs.apk_name }}.sha256
+            dist/update-manifest.json
