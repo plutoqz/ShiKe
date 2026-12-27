@@ -8,6 +8,7 @@ import com.shike.app.core.media.MediaStoreCompressor
 import com.shike.app.core.repository.JournalRepository
 import com.shike.app.core.repository.VaultRepository
 import com.shike.app.core.security.VaultSecurityManager
+import com.shike.app.core.update.AppUpdateManager
 
 class ShikeContainer(application: Application) {
     val journalDatabase: JournalDatabase = JournalDatabase.build(application)
@@ -27,6 +28,7 @@ class ShikeContainer(application: Application) {
         context = application,
         journalDao = journalDatabase.journalDao(),
     )
+    val appUpdateManager: AppUpdateManager = AppUpdateManager(application)
 }
 
 class ShikeApplication : Application() {

@@ -12,7 +12,7 @@
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.2.10-B88652?style=flat-square)
 ![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-6B8370?style=flat-square)
 ![Local-First](https://img.shields.io/badge/Storage-Room%20%2B%20SQLCipher-6E6578?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.2.0-2C2925?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.2.1-2C2925?style=flat-square)
 
 <br />
 
@@ -244,7 +244,8 @@ adb shell am start -a android.intent.action.SEND -t text/plain \
 
 | 权限 | 用途 |
 | :--- | :--- |
-| `INTERNET` | 剪藏网页时可选的 2 秒轻量标题（`og:title`）补全 |
+| `INTERNET` | 剪藏网页时可选的 2 秒轻量标题（`og:title`）补全，以及用户主动检查与下载 GitHub Releases 更新包 |
+| `REQUEST_INSTALL_PACKAGES` | 用户在应用内下载新版本 APK 并校验通过后，拉起系统安装器完成覆盖更新 |
 | `USE_BIOMETRIC` | 密匣生物识别快速解锁 |
 | `ACCESS_COARSE_LOCATION` / `ACCESS_FINE_LOCATION` | 可选的随记地点快照、打卡与漫步轨迹 |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_LOCATION` | 手动开启漫步记录时的前台定位服务 |

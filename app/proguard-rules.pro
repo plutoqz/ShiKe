@@ -10,3 +10,4 @@
 -keep class com.shike.app.core.database.vault.** { *; }
 -keep class com.shike.app.core.repository.VaultBackupPayload { *; }
 -keep class com.shike.app.core.location.TrackPoint { *; }
+-keep class com.shike.app.core.update.** { *; }

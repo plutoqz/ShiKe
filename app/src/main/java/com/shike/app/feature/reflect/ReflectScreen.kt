@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import com.shike.app.core.achievements.EvaluatedAchievement
 import com.shike.app.core.designsystem.Shike
 import com.shike.app.core.location.WalkTrackService
+import com.shike.app.core.update.AppUpdateState
 import com.shike.app.feature.reflect.achievements.AchievementsSubTab
 import com.shike.app.feature.reflect.clips.ClipsSubTab
 import com.shike.app.feature.reflect.footprints.FootprintsSubTab
@@ -53,10 +54,16 @@ enum class ReflectSubTab(val label: String) {
 fun ReflectScreen(
     viewModel: ReflectViewModel,
     evaluatedAchievements: List<EvaluatedAchievement>,
+    appUpdateState: AppUpdateState,
+    currentVersionName: String,
+    currentVersionCode: Int,
+    isDebugBuild: Boolean,
     initialSubTab: ReflectSubTab = ReflectSubTab.REVIEW,
     onDeleteMoment: (String) -> Unit,
     onExportJournalBackup: () -> Unit,
     onImportJournalBackup: () -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
     onOpenProfile: () -> Unit,
     onOpenVault: () -> Unit,
     modifier: Modifier = Modifier,
@@ -146,9 +153,15 @@ fun ReflectScreen(
                 viewModel = viewModel,
                 data = data,
                 evaluatedAchievements = evaluatedAchievements,
+                appUpdateState = appUpdateState,
+                currentVersionName = currentVersionName,
+                currentVersionCode = currentVersionCode,
+                isDebugBuild = isDebugBuild,
                 onDeleteMoment = onDeleteMoment,
                 onExportJournalBackup = onExportJournalBackup,
                 onImportJournalBackup = onImportJournalBackup,
+                onCheckForUpdates = onCheckForUpdates,
+                onOpenUpdateDialog = onOpenUpdateDialog,
                 onOpenProfile = onOpenProfile,
             )
 

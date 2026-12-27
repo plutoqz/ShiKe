@@ -43,11 +43,14 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,7 +60,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.shike.app.core.achievements.AchievementUnlockEvent
 import com.shike.app.core.clip.ClipParser
@@ -71,9 +77,11 @@ import com.shike.app.feature.reflect.achievements.SteamBadgeMedallion
 import com.shike.app.feature.reflect.achievements.achievementIconFor
 import com.shike.app.feature.today.TodayScreen
 import com.shike.app.feature.today.TodayViewModel
+import com.shike.app.feature.update.AppUpdateDialog
 import com.shike.app.feature.vault.VaultScreen
 import com.shike.app.feature.vault.VaultViewModel
 import kotlinx.coroutines.launch
+import java.io.File
 import java.time.LocalDate
 
 class MainActivity : FragmentActivity() {
@@ -145,10 +153,61 @@ private fun ShikeRootApp(
     val bannerEvent by mainViewModel.bannerEvent.collectAsState()
     val clipboardClip by mainViewModel.clipboardClip.collectAsState()
     val evaluatedAchievements by mainViewModel.evaluatedAchievements.collectAsState()
+    val appUpdateState by mainViewModel.appUpdateState.collectAsState()
+    val showUpdateDialog by mainViewModel.showUpdateDialog.collectAsState()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var canInstallPackages by remember { mutableStateOf(mainViewModel.canRequestPackageInstalls()) }
+    var pendingInstallFile by remember { mutableStateOf<File?>(null) }
 
     val todayViewModel: TodayViewModel = viewModel(factory = vmFactory)
     val reflectViewModel: ReflectViewModel = viewModel(factory = vmFactory)
     val vaultViewModel: VaultViewModel = viewModel(factory = vmFactory)
+
+    fun launchInstallerWithFeedback(apkFile: File) {
+        mainViewModel.launchApkInstaller(apkFile)
+            .onFailure { err ->
+                Toast.makeText(
+                    context,
+                    "无法拉起系统安装器：${err.message ?: "请稍后重试"}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val granted = mainViewModel.canRequestPackageInstalls()
+        canInstallPackages = granted
+        val queuedFile = pendingInstallFile
+        pendingInstallFile = null
+        if (granted && queuedFile != null) {
+            launchInstallerWithFeedback(queuedFile)
+        } else if (!granted && queuedFile != null) {
+            Toast.makeText(context, "尚未开启安装未知应用权限，开启后即可安装更新", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canInstallPackages = mainViewModel.canRequestPackageInstalls()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(mainViewModel) {
+        mainViewModel.autoInstallEvents.collect { apkFile ->
+            val granted = mainViewModel.canRequestPackageInstalls()
+            canInstallPackages = granted
+            if (granted) {
+                launchInstallerWithFeedback(apkFile)
+            }
+        }
+    }
 
     LaunchedEffect(bannerEvent) {
         if (bannerEvent != null) {
@@ -285,6 +344,10 @@ private fun ShikeRootApp(
                         MainTab.REFLECT -> ReflectScreen(
                             viewModel = reflectViewModel,
                             evaluatedAchievements = evaluatedAchievements,
+                            appUpdateState = appUpdateState,
+                            currentVersionName = mainViewModel.currentVersionName,
+                            currentVersionCode = mainViewModel.currentVersionCode,
+                            isDebugBuild = mainViewModel.isDebugBuild,
                             initialSubTab = reflectInitialTab,
                             onDeleteMoment = ::deleteMomentWithUndo,
                             onExportJournalBackup = {
@@ -293,6 +356,8 @@ private fun ShikeRootApp(
                             onImportJournalBackup = {
                                 importLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
                             },
+                            onCheckForUpdates = { mainViewModel.checkForUpdates(openDialog = true) },
+                            onOpenUpdateDialog = mainViewModel::openUpdateDialog,
                             onOpenProfile = mainViewModel::openProfile,
                             onOpenVault = mainViewModel::openVault,
                         )
@@ -309,6 +374,43 @@ private fun ShikeRootApp(
                 .statusBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 10.dp),
         )
+
+        if (showUpdateDialog) {
+            AppUpdateDialog(
+                state = appUpdateState,
+                currentVersionName = mainViewModel.currentVersionName,
+                isDebugBuild = mainViewModel.isDebugBuild,
+                canInstallPackages = canInstallPackages,
+                onRetryCheck = { mainViewModel.checkForUpdates(openDialog = true) },
+                onStartDownload = mainViewModel::startUpdateDownload,
+                onCancelDownload = mainViewModel::cancelUpdateDownload,
+                onRequestInstallPermission = { apkFile ->
+                    pendingInstallFile = apkFile
+                    runCatching {
+                        unknownSourcesLauncher.launch(mainViewModel.buildUnknownSourcesSettingsIntent())
+                    }.onFailure {
+                        pendingInstallFile = null
+                        Toast.makeText(context, "无法打开安装权限设置页，请在系统设置中手动开启", Toast.LENGTH_LONG).show()
+                    }
+                },
+                onInstallApk = { apkFile ->
+                    val granted = mainViewModel.canRequestPackageInstalls()
+                    canInstallPackages = granted
+                    if (granted) {
+                        launchInstallerWithFeedback(apkFile)
+                    } else {
+                        pendingInstallFile = apkFile
+                        runCatching {
+                            unknownSourcesLauncher.launch(mainViewModel.buildUnknownSourcesSettingsIntent())
+                        }.onFailure {
+                            pendingInstallFile = null
+                            Toast.makeText(context, "无法打开安装权限设置页，请在系统设置中手动开启", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                onDismiss = mainViewModel::dismissUpdateDialog,
+            )
+        }
     }
 }
 
